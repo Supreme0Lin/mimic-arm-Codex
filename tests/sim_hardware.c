@@ -28,6 +28,7 @@ static sts_status_t write_profiles(void *c, const sts_profile_t *p, size_t n) {
         if (!p[k].id || p[k].id > 6)
             return STS_ERR_INVALID_PARAM;
         s->goal[p[k].id - 1] = p[k].position;
+        s->profile_speed[p[k].id - 1] = p[k].speed;
     }
     return STS_OK;
 }
@@ -39,6 +40,10 @@ static sts_status_t torque(void *c, uint8_t id, bool on) {
     if (!id || id > 6)
         return STS_ERR_INVALID_PARAM;
     s->servo[id - 1].torque = on;
+    if (!on) {
+        s->servo[id - 1].speed = 0;
+        s->servo[id - 1].load = 0;
+    }
     return STS_OK;
 }
 void sim_init(sim_hardware_t *s, const arm_config_t *cfg) {
@@ -46,6 +51,7 @@ void sim_init(sim_hardware_t *s, const arm_config_t *cfg) {
     for (unsigned i = 0; i < 6; i++) {
         s->servo[i].position = cfg->joint[i].zero;
         s->goal[i] = s->servo[i].position;
+        s->profile_speed[i] = cfg->joint[i].speed;
         s->servo[i].voltage = 74;
         s->servo[i].temperature = 30;
         s->servo[i].phase = 4;
@@ -60,6 +66,8 @@ void sim_advance(sim_hardware_t *s, uint32_t ms) {
         return;
     for (unsigned i = 0; i < 6; i++) {
         if (!s->servo[i].torque) {
+            s->servo[i].speed = 0;
+            s->servo[i].load = 0;
             s->updated[i] = s->now;
             continue;
         }
@@ -68,12 +76,21 @@ void sim_advance(sim_hardware_t *s, uint32_t ms) {
             d -= 4096;
         if (d < -2048)
             d += 4096;
+        uint32_t spd = s->profile_speed[i] ? s->profile_speed[i] : 200u;
         uint32_t elapsed = s->now - s->updated[i];
-        int limit = (int)((uint64_t)elapsed * 200 / 1000);
-        if (!d)
+        int limit = (int)((uint64_t)elapsed * spd / 1000u);
+        if (!d) {
+            s->servo[i].speed = 0;
+            s->servo[i].load = (i == 1 || i == 2) ? 42 : 14;
             s->updated[i] = s->now;
-        else if (limit)
-            s->updated[i] += (uint32_t)limit * 5;
+        } else if (limit) {
+            int sign = d > 0 ? 1 : -1;
+            int raw_spd = sign * (int)spd;
+            s->servo[i].speed =
+                (int16_t)((s->servo[i].phase & 4) ? raw_spd : (raw_spd / 50));
+            s->servo[i].load = (int16_t)(sign * 115);
+            s->updated[i] += (uint32_t)(((uint64_t)(unsigned)limit * 1000u) / spd);
+        }
         if (d > limit)
             d = limit;
         if (d < -limit)

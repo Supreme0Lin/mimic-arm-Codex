@@ -21,8 +21,25 @@ HELLO, STATE, ENABLE, TARGETS, STOP, CLEAR_FAULT, HEARTBEAT, CONFIG, SET_CONFIG,
 RESULTS = ['OK', 'INVALID', 'BAD_STATE', 'RANGE', 'IO', 'FAULTED', 'SEQUENCE', 'CONFIG', 'NOT_READY', 'BUSY']
 MODES = ['DISABLED', 'READY', 'ACTIVE', 'HOLD', 'FAULT']
 FAULTS = ['NONE', 'COMMUNICATION', 'LIMIT', 'DEVICE', 'HEARTBEAT', 'MOTION_TIMEOUT', 'TORQUE', 'BOOT_TORQUE_ON', 'CONFIG']
+SERVO_ERROR_BITS = (
+    (0x01, '电压异常'),
+    (0x02, '角度传感异常'),
+    (0x04, '温度过高'),
+    (0x08, '指令越界'),
+    (0x10, '校验异常'),
+    (0x20, '过载保护'),
+)
 JOINT_CONFIG = struct.Struct('<BbHHHiiHBBBBI2x')
 JOINT_STATE = struct.Struct('<HiiHhhBBBBB')
+
+def decode_servo_error(error: int) -> list[str]:
+    if not error:
+        return []
+    labels = [name for bit, name in SERVO_ERROR_BITS if error & bit]
+    unknown = error & ~0x3f
+    if unknown:
+        labels.append(f'未知位(0x{unknown:02X})')
+    return labels
 
 def crc16(data: bytes) -> int:
     crc = 0xffff
@@ -44,6 +61,8 @@ class Parser:
         self.bad_crc = 0
         self.last_feed = time.monotonic()
     def feed(self, data: bytes):
+        if not data:
+            return []
         packets = []
         now = time.monotonic()
         if now - self.last_feed > 0.25:
@@ -160,7 +179,7 @@ class ArmClient:
     enable() starts automatic heartbeats. close() attempts HOLD, never automatic
     torque release. Acknowledged targets are accepted desired positions, not arrival.
     """
-    def __init__(self, port: str, baudrate: int = 115200, timeout: float = 0.8):
+    def __init__(self, port: str, baudrate: int = 115200, timeout: float = 1.0):
         self.channel = SerialChannel(port, baudrate)
         self.timeout = timeout
         self.parser = Parser()
@@ -214,6 +233,7 @@ class ArmClient:
                                angle_deg=None if angle == -2147483648 else angle/1000,
                                desired_deg=desired/1000, sample_age_ms=age, valid=bool(online & 1 << i),
                                reached=bool(reached & 1 << i), speed_raw=speed, load_raw=load,
+                               load_pct=round(load / 10, 1),
                                voltage=voltage/10, temperature=temp, error=error, torque=tq, phase=phase,
                                speed_rpm=speed * (0.0146 if phase & 4 else 0.732)))
         return dict(uptime_ms=uptime, mode=MODES[mode] if mode < len(MODES) else mode,
@@ -227,7 +247,12 @@ class ArmClient:
         self.configuration = configuration
         if save:
             # Applying config invalidates old feedback. Wait for a fresh disabled scan.
-            time.sleep(0.15)
+            deadline = time.monotonic() + 1.5
+            while time.monotonic() < deadline:
+                state = self.state()
+                if state['online_mask'] == 63 and all(j['sample_age_ms'] <= 200 for j in state['joints']):
+                    break
+                time.sleep(0.04)
             self._request(SAVE_CONFIG)
     def save_config(self):
         self._request(SAVE_CONFIG)
@@ -301,6 +326,7 @@ class ArmClient:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--port', required=True)
+    parser.add_argument('--baudrate', type=int, choices=(115200, 1000000), default=115200)
     sub = parser.add_subparsers(dest='command', required=True)
     sub.add_parser('state')
     watch = sub.add_parser('watch'); watch.add_argument('--hz', type=float, default=10); watch.add_argument('--duration', type=float, default=10)
@@ -309,9 +335,10 @@ def main():
     sub.add_parser('clear-fault')
     stop = sub.add_parser('stop'); stop.add_argument('--release', action='store_true', help='explicitly disable all six torques; support the arm first')
     move = sub.add_parser('move'); move.add_argument('--angles', nargs=6, type=float, required=True); move.add_argument('--enable', action='store_true'); move.add_argument('--timeout', type=float, default=30)
+    home = sub.add_parser('home'); home.add_argument('--enable', action='store_true'); home.add_argument('--timeout', type=float, default=30)
     jog = sub.add_parser('jog'); jog.add_argument('--joint', type=int, choices=range(1,7), required=True); jog.add_argument('--delta', type=float, required=True); jog.add_argument('--enable', action='store_true'); jog.add_argument('--timeout', type=float, default=30)
     args = parser.parse_args()
-    with ArmClient(args.port) as arm:
+    with ArmClient(args.port, baudrate=args.baudrate) as arm:
         if args.command == 'state':
             print(json.dumps(arm.state(), ensure_ascii=False, indent=2))
         elif args.command == 'watch':
@@ -341,6 +368,8 @@ def main():
                     raise RuntimeError('all six fresh valid joint angles are required')
                 angles = [j['angle_deg'] for j in state['joints']]
                 angles[args.joint-1] += args.delta
+            elif args.command == 'home':
+                angles = [0.0] * 6
             else:
                 angles = args.angles
             arm.enable(); arm.set_targets(angles)

@@ -16,10 +16,10 @@ arm() { python3 host/mimic_arm.py --port /dev/ttyACM0 "$@"; }
 完整调用格式为：
 
 ```text
-python3 host/mimic_arm.py --port 串口路径 子命令 [子命令参数]
+python3 host/mimic_arm.py --port 串口路径 [--baudrate 115200|1000000] 子命令 [子命令参数]
 ```
 
-`--port` 放在子命令前面。默认协议端口是原生 USB Serial/JTAG；选择 UART0 或 UART2 模式时，使用对应适配器端口，波特率为 115200。当前命令行没有 `--baudrate` 参数。
+`--port` 放在子命令前面。默认协议端口是原生 USB Serial/JTAG；选择 UART0 或 UART2 模式时，使用对应适配器端口，默认波特率为 115200。
 
 ## 命令表
 
@@ -27,14 +27,15 @@ python3 host/mimic_arm.py --port 串口路径 子命令 [子命令参数]
 | --- | --- | --- |
 | 查看帮助 | `arm --help` | 查看全部子命令，不连接设备 |
 | 查看某命令帮助 | `arm jog --help` | 其他子命令同理，不连接设备 |
-| 单次状态 | `arm state` | 返回六轴位置、角度、速度、电压、温度、扭矩和故障等 JSON |
+| 单次状态 | `arm state` | 返回六轴位置、角度、速度、负载百分比、电压、温度、扭矩和故障等 JSON |
 | 连续状态 | `arm watch --hz 10 --duration 10` | 持续约 10 秒，按所设间隔请求状态 |
 | 读取配置 | `arm config` | 返回标定、限位、速度、心跳等配置 JSON |
 | 导出配置 | `arm config > calibration.json` | 保存当前配置到文件 |
 | 临时应用配置 | `arm apply-config calibration.json` | 六轴均关闭扭矩且有新鲜反馈时允许；重启后恢复上次保存值或默认值 |
-| 应用并保存配置 | `arm apply-config calibration.json --save` | 应用后保存到 ESP32 的 NVS，重启后加载 |
+| 应用并保存配置 | `arm apply-config calibration.json --save` | 应用后自动等待新鲜扫描并保存到 ESP32 的 NVS，重启后加载 |
 | 单关节相对点动 | `arm jog --joint N --delta D --enable --timeout 30` | 槽位 N 从当前角度改变 D 度；其他槽位目标取当前反馈 |
-| 六关节绝对目标 | `arm move --angles A1 A2 A3 A4 A5 A6 --enable --timeout 30` | 六个角度按逻辑槽位 1～6 排列，全部必须合法 |
+| 六关节绝对目标 | `arm move --angles A1 A2 A3 A4 A5 A6 --enable --timeout 30` | 六个角度按逻辑槽位 1～6 排列，等时协同插补推进 |
+| 平顺回标定零位 | `arm home --enable --timeout 30` | 六轴等时协同回到软件标定 `0°` 姿态 |
 | 停止并保持 | `arm stop` | 请求当前位置保持，保留已使能轴的扭矩 |
 | 关闭全部扭矩 | `arm stop --release` | 显式释放六轴，先机械支撑重力关节 |
 | 清除故障 | `arm clear-fault` | 原因排除、通信与反馈合法后清除锁存；不会自动使能或恢复运动 |

@@ -54,12 +54,15 @@ static int16_t signed_magnitude(uint16_t v, unsigned sign) {
     int16_t magnitude = (int16_t)(v & (bit - 1));
     return (v & bit) ? (int16_t)-magnitude : magnitude;
 }
+static bool ok_or_servo_data(sts_status_t s, uint8_t expected) {
+    return s == STS_OK || (s == STS_ERR_SERVO && bus.last_param_len == expected);
+}
 static sts_status_t read_feedback(void *unused, uint8_t id, arm_feedback_t *out) {
     (void)unused;
-    uint8_t p[8], torque = 0;
+    uint8_t p[8] = {0}, torque = 0;
     sts_status_t s = sts_bus_read(&bus, id, 0x38, p, sizeof p);
     out->error = bus.last_servo_error;
-    if (s != STS_OK)
+    if (!ok_or_servo_data(s, sizeof p))
         return s;
     out->position = sts_le_to_u16(p);
     out->speed = signed_magnitude(sts_le_to_u16(p + 2), 15);
@@ -68,12 +71,13 @@ static sts_status_t read_feedback(void *unused, uint8_t id, arm_feedback_t *out)
     out->temperature = p[7];
     s = sts_bus_read(&bus, id, 0x28, &torque, 1);
     out->error |= bus.last_servo_error;
-    out->torque = torque;
-    if (s != STS_OK)
+    if (!ok_or_servo_data(s, 1))
         return s;
+    out->torque = torque;
     if (!phase_known[id]) {
         s = sts_bus_read(&bus, id, 0x12, &phase_cache[id], 1);
-        if (s != STS_OK)
+        out->error |= bus.last_servo_error;
+        if (!ok_or_servo_data(s, 1))
             return s;
         phase_known[id] = true;
     }
@@ -245,18 +249,21 @@ void app_main(void) {
             last = t;
             arm_tick(&arm);
         }
-        if (parser.length && monotonic_ms(NULL) - last_rx > 200)
-            parser.length = 0; /* 丢弃停在半帧的请求，不让错误长度永久阻塞解析。 */
-        uint8_t input[128];
-        int n = host_read(input, sizeof input);
-        if (n > 0)
+        uint8_t input[256];
+        bool got_bytes = false;
+        int n;
+        while ((n = host_read(input, sizeof input)) > 0) {
+            got_bytes = true;
             last_rx = monotonic_ms(NULL);
-        for (int i = 0; i < n; i++)
-            if (hp_feed(&parser, input[i], &request)) {
-                size_t size = hp_server_handle(&server, &request, response, sizeof response);
-                if (size && host_write(response, size) != (int)size)
-                    ESP_LOGW(TAG, "Host response incomplete; client may retry same sequence");
-            }
+            for (int i = 0; i < n; i++)
+                if (hp_feed(&parser, input[i], &request)) {
+                    size_t size = hp_server_handle(&server, &request, response, sizeof response);
+                    if (size && host_write(response, size) != (int)size)
+                        ESP_LOGW(TAG, "Host response incomplete; client may retry same sequence");
+                }
+        }
+        if (!got_bytes && parser.length && monotonic_ms(NULL) - last_rx > 200)
+            parser.length = 0; /* 丢弃停在半帧的请求，不让错误长度永久阻塞解析。 */
         vTaskDelay(1);
     }
 }

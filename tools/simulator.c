@@ -33,8 +33,10 @@ int main(void) {
     arm_tick(&arm);
     for (;;) {
         uint64_t t = millis();
-        sim_advance(&sim, (uint32_t)(t - previous));
-        previous = t;
+        if (t > previous) {
+            sim_advance(&sim, (uint32_t)(t - previous));
+            previous = t;
+        }
         if (sim.now - last >= ARM_POLL_MS) {
             last = sim.now;
             arm_tick(&arm);
@@ -49,11 +51,14 @@ int main(void) {
                 continue;
             return 1;
         }
-        if (!ready)
+        if (!ready) {
+            if (parser.length && sim.now - last_rx > 200)
+                parser.length = 0;
             continue;
+        }
         if (parser.length && sim.now - last_rx > 200)
             parser.length = 0;
-        uint8_t input[128];
+        uint8_t input[256];
         ssize_t n = read(STDIN_FILENO, input, sizeof input);
         if (n <= 0)
             return n == 0 ? 0 : 1;

@@ -1,10 +1,17 @@
+# Host & test builds
 build/
-controller/build/
-controller/build-uart0/
-controller/sdkconfig.uart0
-controller/sdkconfig.uart0.old
-*.o
-__pycache__/
-*.pyc
+host/build/
 controller/components/sts/test_sts
+*.o
+
+# ESP-IDF builds & temporary configs
+controller/build/
+controller/build-*/
+controller/sdkconfig.uart0
+controller/sdkconfig*.old
+
+# Python cache & local notes
+__pycache__/
+*.py[cod]
+.pytest_cache/
 mimic-arm-context*.md

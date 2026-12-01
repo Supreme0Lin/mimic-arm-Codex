@@ -52,7 +52,7 @@ git config --global user.email "你的邮箱"
 ssh-keygen -t ed25519 -C "lin@home"    # 三个提问都直接回车
 cat ~/.ssh/id_ed25519.pub              # 复制公钥（带 .pub）添加到 GitHub
 ssh -T git@github.com                  # 看到 Hi 用户名 即成功
-git clone git@github.com:Supreme0Lin/mimic-arm.git ~/mimic-arm-Codex
+git clone git@github.com:Supreme0Lin/mimic-arm-Codex.git ~/mimic-arm-Codex
 ```
 
 **私钥 `id_ed25519`（不带 .pub）绝不能给任何人，也不能放进仓库。**
@@ -91,12 +91,13 @@ bash
 ```bash
 cd ~/mimic-arm-Codex/controller
 
-idf.py build                           # 编译，出现 Project build complete 即成功
-idf.py -p /dev/ttyACM0 flash monitor   # 烧录后看日志（最常用，会自动先编译）
-idf.py -p /dev/ttyACM0 monitor         # 只看日志，不烧录
+idf.py build                    # 编译默认原生 USB 固件，出现 Project build complete 即成功
+idf.py -p /dev/ttyACM0 flash    # 仅烧录固件（注意：/dev/ttyACM0 为二进制协议口，不要与上位机同时挂 monitor）
+idf.py -p /dev/ttyUSB0 monitor  # 如需查看文本日志，请在默认 USB 固件下连接独立 UART0 日志口查看
 ```
 
 - **退出监视器：`Ctrl + ]`**
+- **重要提醒**：不要在上位机（GUI 或 `mimic_arm.py`）使用的同一个协议串口上同时运行 `idf.py monitor`
 - 烧录成功的标志：`Hash of data verified`
 - 卡在 `Connecting....`：按住开发板的 BOOT 键，开始写入后松开
 

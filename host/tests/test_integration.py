@@ -16,7 +16,9 @@ SIMULATOR = os.environ.get('MIMIC_SIMULATOR', str(pathlib.Path(__file__).resolve
 class SimulatedLink:
     """Real C driver and protocol behind a POSIX serial PTY; may drop one ACK."""
     def __init__(self, drop_enable=False):
+        import tty
         self.master, self.slave = os.openpty()
+        tty.setraw(self.slave)
         self.port = os.ttyname(self.slave)
         self.process = subprocess.Popen([SIMULATOR], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.event = threading.Event()
@@ -57,7 +59,9 @@ class SimulatedLink:
 
 class ParserTests(unittest.TestCase):
     def test_crc_and_fragmented_noise(self):
+        from mimic_arm import decode_servo_error
         self.assertEqual(crc16(b'123456789'), 0x29b1)
+        self.assertEqual(decode_servo_error(0x25), ['电压异常', '温度过高', '过载保护'])
         parser = Parser()
         valid = encode(2, 65535, b'payload')
         damaged = bytearray(valid)
@@ -71,6 +75,8 @@ class ParserTests(unittest.TestCase):
         parser = Parser()
         self.assertEqual(parser.feed(b'\xa5\x5a\x01\x02\x01\x00\x00\x02'), [])
         parser.last_feed -= 1
+        # Empty reads must not refresh last_feed and prevent half-frame expiration
+        self.assertEqual(parser.feed(b''), [])
         self.assertEqual(parser.feed(encode(2, 3)), [(2, 3, b'')])
     def test_config_round_trip(self):
         # Wire values are integer quantities and fixed-size; no native struct layout.

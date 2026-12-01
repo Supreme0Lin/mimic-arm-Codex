@@ -156,5 +156,53 @@ class WorkerTests(unittest.TestCase):
             validate_targets([float('inf')] * 6, self.worker.client.configuration)
 
 
+    def test_live_slider_stream_coalescing(self):
+        self.enable()
+        self.assertTrue(self.worker.submit_stream([0.2, 0, 0, 0, 0.2, 0]))
+        self.assertTrue(self.worker.submit_stream([0.6, -0.4, 0, 0, 0.5, 0]))
+        reached = self.wait_for(
+            lambda e: e['kind'] == 'state' and e['state']['reached_mask'] == 63 and
+            abs(e['state']['joints'][0]['angle_deg'] - 0.6) < 0.2)['state']
+        self.assertAlmostEqual(reached['joints'][1]['angle_deg'], -0.4, delta=0.25)
+
+    def test_pose_sequence_and_stop_cancellation(self):
+        self.enable()
+        poses = [
+            dict(name='姿态 A', angles=[0.5, 0, 0, 0, 0.4, 0]),
+            dict(name='姿态 B', angles=[0, 0, 0, 0, 0, 0]),
+        ]
+        self.command('sequence', waypoints=poses, dwell=0.1)
+        self.wait_for(lambda e: e['kind'] == 'log' and '姿态序列执行完成' in e['message'], timeout=6)
+        self.idle()
+        self.assertLessEqual(abs(self.worker.client.state()['joints'][0]['angle_deg']), 0.25)
+        # Verify STOP immediately aborts a long multi-pose sequence and enters HOLD
+        long_poses = [
+            dict(name='远端姿态', angles=[8.0, -6.0, 5.0, 0, 2.0, 0]),
+            dict(name='末姿态', angles=[0, 0, 0, 0, 0, 0]),
+        ]
+        self.command('sequence', waypoints=long_poses, dwell=1.0)
+        self.wait_for(lambda e: e['kind'] == 'log' and '远端姿态' in e['message'])
+        self.assertTrue(self.worker.submit('stop'))
+        hold = self.wait_for(lambda e: e['kind'] == 'state' and e['state']['mode'] == 'HOLD')['state']
+        self.idle()
+        self.assertEqual(hold['torque_mask'], 63)
+
+    def test_graphical_apply_config_requires_torque_off(self):
+        from dataclasses import asdict
+        cfg = asdict(self.worker.client.configuration)
+        cfg['joints'][4]['rate_mdeg_s'] = 15000
+        self.enable()
+        self.command('apply_config', config=cfg, save=False)
+        self.wait_for(lambda e: e['kind'] == 'error' and '关闭扭矩' in e['message'])
+        self.idle()
+        self.command('release')
+        self.wait_for(lambda e: e['kind'] == 'state' and e['state']['torque_mask'] == 0)
+        self.idle()
+        self.command('apply_config', config=cfg, save=True)
+        updated = self.wait_for(lambda e: e['kind'] == 'config')['config']
+        self.idle()
+        self.assertEqual(updated['joints'][4]['rate_mdeg_s'], 15000)
+
+
 if __name__ == '__main__':
     unittest.main()

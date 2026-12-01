@@ -261,7 +261,8 @@ static int fake_write(void *c, const uint8_t *tx, size_t n, uint32_t timeout) {
         s->ready = s->now + 25;
     } else
         s->ready = s->now;
-    size_t len = sts_build_frame(tx[2], s->mode == 1 ? 4 : 0, data, s->mode == 1 ? 0 : count, reply,
+    uint8_t err_byte = s->mode == 1 ? 4 : (s->mode == 6 ? 0x24 : 0);
+    size_t len = sts_build_frame(tx[2], err_byte, data, s->mode == 1 ? 0 : count, reply,
                                  sizeof reply);
     if (s->mode == 2)
         reply[len - 1] ^= 1;
@@ -290,7 +291,7 @@ static void test_protocol_bounds(void) {
     CHECK(sts_parse_reply(out, sizeof out, NULL) == STS_ERR_INVALID_PARAM);
 }
 static void test_bus(void) {
-    for (unsigned mode = 0; mode <= 5; mode++) {
+    for (unsigned mode = 0; mode <= 6; mode++) {
         fake_uart_t s = {.mode = mode};
         sts_bus_t b;
         sts_transport_t io = {&s, fake_write, fake_read, fake_now};
@@ -298,8 +299,8 @@ static void test_bus(void) {
         uint8_t value = 99;
         sts_status_t result = sts_bus_read(&b, 5, 0x3e, &value, 1);
         if (mode == 1) {
-            CHECK(result == STS_ERR_SERVO && b.last_servo_error == 4);
-            CHECK(value == 99);
+            CHECK(result == STS_ERR_SERVO && b.last_servo_error == 4 && b.last_param_len == 0);
+            CHECK(value == 99 && !b.needs_recovery);
         } else if (mode == 2)
             CHECK(result == STS_ERR_CHECKSUM);
         else if (mode == 5) {
@@ -307,6 +308,9 @@ static void test_bus(void) {
             CHECK(sts_bus_read(&b, 5, 0x3f, &value, 1) == STS_OK);
             CHECK(value == 33);
             CHECK(b.recovered == 2);
+        } else if (mode == 6) {
+            CHECK(result == STS_ERR_SERVO && b.last_servo_error == 0x24 && b.last_param_len == 1);
+            CHECK(value == 33 && !b.needs_recovery);
         } else
             CHECK(result == STS_OK && value == 33);
     }
@@ -410,6 +414,98 @@ static void test_host(void) {
     CHECK(handle(&server, &f) == ARM_OK);
     CHECK(a.fault == ARM_HEARTBEAT_FAULT);
 }
+static void test_coordination_and_regressions(void) {
+    arm_driver_t a;
+    sim_hardware_t s;
+    arm_config_t c;
+    /* 1. 六轴等时协同插补 + 动态舵机速度档匹配 + 到位后持位抗微扰。 */
+    setup(&a, &s, &c);
+    CHECK(arm_enable(&a) == ARM_OK);
+    CHECK(arm_set_targets(&a, (int32_t[6]){4000, 2000, 1000, -2000, 1000, 0}) == ARM_OK);
+    for (unsigned k = 0; k < 4; k++) {
+        sim_advance(&s, 50);
+        arm_heartbeat(&a);
+        arm_tick(&a);
+        CHECK(!a.fault);
+    }
+    /* 半程时刻（200ms / 400ms）：各轴按目标比例同步推进至约 50%，次动轴自动降速平顺跟随。 */
+    CHECK(abs(a.commanded[0] - 2000) <= 150);
+    CHECK(abs(a.commanded[1] - 1000) <= 150);
+    CHECK(abs(a.commanded[2] - 500) <= 150);
+    CHECK(abs(a.commanded[3] + 1000) <= 150);
+    CHECK(s.profile_speed[2] >= 50 && s.profile_speed[2] < s.profile_speed[0]);
+    for (unsigned k = 0; k < 12; k++) {
+        sim_advance(&s, 50);
+        arm_heartbeat(&a);
+        arm_tick(&a);
+        CHECK(!a.fault);
+    }
+    CHECK(a.reached_mask == 63 && a.motion_budget_ms == 0);
+    /* 到位 5 秒后在持位态出现 6 格（< 2°）微扰，不应误触发 ARM_MOTION_TIMEOUT。 */
+    for (unsigned k = 0; k < 100; k++) {
+        sim_advance(&s, 50);
+        arm_heartbeat(&a);
+        arm_tick(&a);
+    }
+    s.servo[0].position = (uint16_t)((s.servo[0].position + 6) % 4096);
+    arm_heartbeat(&a);
+    arm_tick(&a);
+    CHECK(!a.fault && a.mode == ARM_ACTIVE);
+    /* 2. 软件斜坡 rate_mdeg_s 高于硬件速度档 speed 时自动受硬件速度上限约束，长行程不超前脱节。 */
+    setup(&a, &s, &c);
+    c.joint[0].speed = 60;
+    c.joint[0].rate_mdeg_s = 50000;
+    CHECK(arm_stop(&a, true) == ARM_OK);
+    CHECK(arm_apply_config(&a, &c) == ARM_OK);
+    sim_init(&s, &c);
+    s.now = 200;
+    arm_tick(&a);
+    CHECK(arm_enable(&a) == ARM_OK);
+    CHECK(arm_set_targets(&a, (int32_t[6]){8000, 0, 0, 0, 0, 0}) == ARM_OK);
+    for (unsigned k = 0; k < 60; k++) {
+        sim_advance(&s, 50);
+        arm_heartbeat(&a);
+        arm_tick(&a);
+        CHECK(!a.fault);
+    }
+    CHECK(a.reached_mask == 63);
+    /* 3. 舵机设备报警优先报告 ARM_DEVICE_FAULT；无扭矩下清除故障应回到 ARM_READY 而非 ARM_HOLD。 */
+    s.servo[2].error = 0x20;
+    sim_advance(&s, 50);
+    arm_heartbeat(&a);
+    arm_tick(&a);
+    CHECK(a.fault == ARM_DEVICE_FAULT && a.mode == ARM_FAULT);
+    CHECK(arm_stop(&a, true) == ARM_OK);
+    CHECK(arm_clear_fault(&a) == ARM_NOT_READY);
+    s.servo[2].error = 0;
+    CHECK(arm_clear_fault(&a) == ARM_OK);
+    CHECK(a.mode == ARM_READY && !a.fault);
+    /* 4. 接近整圈行程（range_span=4094）首尾相差 359.7°（圆周差仅 3 格）时绝不误判为到位。 */
+    arm_default_config(&c);
+    c.joint[0].range_start = 0;
+    c.joint[0].range_span = 4094;
+    c.joint[0].zero = 2048;
+    c.joint[0].direction = 1;
+    c.joint[0].min_mdeg = -179912;
+    c.joint[0].max_mdeg = 179824;
+    CHECK(arm_config_valid(&c));
+    sim_init(&s, &c);
+    s.now = 100;
+    s.servo[0].position = 4094; /* 行程上端（+179.824°），与目标位置 1（-179.912°）圆周仅差 3 格 */
+    arm_io_t io = sim_io(&s);
+    arm_init(&a, &c, &io);
+    arm_tick(&a);
+    CHECK(arm_enable(&a) == ARM_OK);
+    s.stall = true;
+    CHECK(arm_set_targets(&a, (int32_t[6]){-179912, 0, 0, 0, 0, 0}) == ARM_OK);
+    for (unsigned k = 0; k < 4; k++) {
+        sim_advance(&s, 50);
+        arm_heartbeat(&a);
+        arm_tick(&a);
+        CHECK(!a.fault);
+    }
+    CHECK(!(a.reached_mask & 1u));
+}
 int main(void) {
     test_coordinates();
     test_control();
@@ -417,6 +513,7 @@ int main(void) {
     test_protocol_bounds();
     test_bus();
     test_host();
+    test_coordination_and_regressions();
     printf("PASS: %u assertions, protocol/bus/coordinates/control/faults/session tests\n", checks);
     return 0;
 }

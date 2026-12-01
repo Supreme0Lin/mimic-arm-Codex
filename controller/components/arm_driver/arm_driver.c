@@ -144,7 +144,7 @@ static void refresh(arm_driver_t *a) {
             if (!arm_position_to_angle(f.position, &a->config.joint[i], &a->angle[i]))
                 a->angle[i] = INT32_MIN;
         } else {
-            a->feedback[i].error = f.error;
+            a->feedback[i].error = (s == STS_ERR_SERVO && !f.error) ? 0x80u : f.error;
         }
     }
 }
@@ -157,12 +157,15 @@ static bool fresh_all(const arm_driver_t *a) {
     return true;
 }
 static arm_fault_t health(const arm_driver_t *a) {
+    for (unsigned i = 0; i < 6; i++)
+        if (a->feedback[i].error)
+            return ARM_DEVICE_FAULT;
     if (!fresh_all(a))
         return ARM_COMM_FAULT;
     for (unsigned i = 0; i < 6; i++) {
         const arm_joint_config_t *j = &a->config.joint[i];
         const arm_feedback_t *f = &a->feedback[i];
-        if (f->error || f->temperature >= j->max_temp || f->voltage < j->min_voltage ||
+        if (f->temperature >= j->max_temp || f->voltage < j->min_voltage ||
             f->voltage > j->max_voltage)
             return ARM_DEVICE_FAULT;
         if (a->angle[i] == INT32_MIN || a->angle[i] < j->min_mdeg || a->angle[i] > j->max_mdeg)
@@ -201,6 +204,27 @@ static void fault(arm_driver_t *a, arm_fault_t why) {
         a->fault = why;
     a->mode = ARM_FAULT;
     (void)hold(a, false);
+}
+static uint32_t effective_rate_mdeg_s(const arm_joint_config_t *j, uint8_t phase,
+                                      bool phase_valid) {
+    uint32_t counts_s = j->speed;
+    if (phase_valid && !(phase & 0x04u))
+        counts_s = (j->speed / 50u) * 50u;
+    uint32_t hw_mdeg_s = (uint32_t)((uint64_t)counts_s * 360000u / 4096u);
+    if (hw_mdeg_s < 100u)
+        hw_mdeg_s = 100u;
+    return j->rate_mdeg_s < hw_mdeg_s ? j->rate_mdeg_s : hw_mdeg_s;
+}
+static uint16_t matched_servo_speed(const arm_joint_config_t *j, uint32_t axis_rate_mdeg_s) {
+    if (!axis_rate_mdeg_s)
+        return j->speed;
+    /* 按当前插补角速度匹配舵机速度档（预留约 15% 跟踪裕量），消除低速/协同运动下的 20Hz 启停顿挫。 */
+    uint32_t fine = (uint32_t)(((uint64_t)axis_rate_mdeg_s * 4096u * 23u + 7199999u) / 7200000u);
+    if (fine < 50u)
+        fine = 50u;
+    if (fine > j->speed)
+        fine = j->speed;
+    return (uint16_t)fine;
 }
 void arm_heartbeat(arm_driver_t *a) {
     if (a && a->initialized)
@@ -252,27 +276,62 @@ void arm_tick(arm_driver_t *a) {
     if (dt > 100)
         dt = 100;
     a->last_step_ms = t;
+    /* 六轴关节空间等时协同插补：以剩余耗时最长的轴为主导，其余轴按比例平顺同步推进，同时到点。 */
+    uint32_t eff_rate[6], rem[6];
+    unsigned lead = 0;
+    for (unsigned i = 0; i < 6; i++) {
+        const arm_joint_config_t *j = &a->config.joint[i];
+        eff_rate[i] = effective_rate_mdeg_s(j, a->feedback[i].phase, true);
+        int64_t diff_rem = (int64_t)a->desired[i] - (int64_t)a->commanded[i];
+        rem[i] = (uint32_t)(diff_rem < 0 ? -diff_rem : diff_rem);
+        if ((uint64_t)rem[i] * eff_rate[lead] > (uint64_t)rem[lead] * eff_rate[i])
+            lead = i;
+    }
+    uint32_t lead_step = 0;
+    if (rem[lead] && dt) {
+        uint64_t raw_step = (uint64_t)eff_rate[lead] * dt / 1000u;
+        if (!raw_step)
+            raw_step = 1;
+        lead_step = raw_step >= rem[lead] ? rem[lead] : (uint32_t)raw_step;
+    }
     sts_profile_t p[6];
     int32_t next[6];
     bool changed = false;
     a->reached_mask = 0;
     for (unsigned i = 0; i < 6; i++) {
         const arm_joint_config_t *j = &a->config.joint[i];
-        int32_t d = a->desired[i] - a->commanded[i];
-        int32_t step = (int32_t)((uint64_t)j->rate_mdeg_s * dt / 1000);
-        if (d > step)
-            d = step;
-        if (d < -step)
-            d = -step;
+        int32_t d = 0;
+        uint32_t axis_rate = 0;
+        if (rem[i] && lead_step) {
+            axis_rate = (uint32_t)((uint64_t)rem[i] * eff_rate[lead] / rem[lead]);
+            if (axis_rate > eff_rate[i])
+                axis_rate = eff_rate[i];
+            if (lead_step >= rem[lead]) {
+                d = a->desired[i] - a->commanded[i];
+            } else {
+                int64_t total_d = (int64_t)a->desired[i] - (int64_t)a->commanded[i];
+                int32_t max_step = (int32_t)((uint64_t)eff_rate[i] * dt / 1000u);
+                if (!max_step)
+                    max_step = 1;
+                d = divide_nearest(total_d * (int64_t)lead_step, (int32_t)rem[lead]);
+                if (!d)
+                    d = total_d > 0 ? 1 : -1;
+                if (d > max_step)
+                    d = max_step;
+                if (d < -max_step)
+                    d = -max_step;
+            }
+        }
         next[i] = a->commanded[i] + d;
         uint16_t goal;
         if (!arm_angle_to_position(next[i], j, &goal)) {
             fault(a, ARM_LIMIT_FAULT);
             return;
         }
-        p[i] = (sts_profile_t){j->id, j->acceleration, goal, j->speed};
+        p[i] = (sts_profile_t){j->id, j->acceleration, goal, matched_servo_speed(j, axis_rate)};
         changed |= next[i] != a->commanded[i];
-        int32_t following = abs(a->angle[i] - a->commanded[i]);
+        int64_t fdiff = (int64_t)a->angle[i] - (int64_t)a->commanded[i];
+        int32_t following = (int32_t)(fdiff < 0 ? -fdiff : fdiff);
         if (following > 2000) {
             if (!a->tracking_since[i])
                 a->tracking_since[i] = t ? t : 1;
@@ -283,12 +342,12 @@ void arm_tick(arm_driver_t *a) {
         } else
             a->tracking_since[i] = 0;
         uint16_t final;
-        arm_angle_to_position(a->desired[i], j, &final);
-        int32_t diff = (int32_t)a->feedback[i].position - final;
-        if (diff > 2047)
-            diff -= 4096;
-        if (diff < -2048)
-            diff += 4096;
+        if (!arm_angle_to_position(a->desired[i], j, &final)) {
+            fault(a, ARM_LIMIT_FAULT);
+            return;
+        }
+        int32_t diff = offset(a->feedback[i].position, j->range_start) -
+                       offset(final, j->range_start);
         if (abs(diff) <= 4) {
             if (a->stable[i] < 3)
                 a->stable[i]++;
@@ -297,8 +356,9 @@ void arm_tick(arm_driver_t *a) {
         if (a->stable[i] >= 3)
             a->reached_mask |= (uint8_t)(1u << i);
     }
-    if (a->motion_budget_ms && a->reached_mask != 63 &&
-        t - a->motion_start_ms > a->motion_budget_ms) {
+    if (a->reached_mask == 63)
+        a->motion_budget_ms = 0; /* 已稳定到位后解除本次到位时限，后续持位由跟随误差门限监护。 */
+    if (a->motion_budget_ms && t - a->motion_start_ms > a->motion_budget_ms) {
         fault(a, ARM_MOTION_TIMEOUT);
         return;
     }
@@ -332,11 +392,9 @@ arm_result_t arm_enable(arm_driver_t *a) {
     if (health(a))
         return ARM_NOT_READY;
     for (unsigned i = 0; i < 6; i++) {
-        int32_t d = (int32_t)a->feedback[i].position - previous[i];
-        if (d > 2047)
-            d -= 4096;
-        if (d < -2048)
-            d += 4096;
+        const arm_joint_config_t *j = &a->config.joint[i];
+        int32_t d = offset(a->feedback[i].position, j->range_start) -
+                    offset(previous[i], j->range_start);
         if (abs(d) > 4)
             return ARM_BUSY;
     }
@@ -390,8 +448,10 @@ arm_result_t arm_set_targets(arm_driver_t *a, const int32_t target[6]) {
         if (!arm_angle_to_position(target[i], j, &p))
             return ARM_RANGE;
         arm_position_to_angle(p, j, &actual[i]);
-        uint32_t travel = (uint32_t)abs(actual[i] - a->angle[i]);
-        uint32_t ms = (uint32_t)((uint64_t)travel * 1000 / j->rate_mdeg_s) + 3000;
+        uint32_t eff_rate = effective_rate_mdeg_s(j, a->feedback[i].phase, true);
+        int64_t diff = (int64_t)actual[i] - (int64_t)a->angle[i];
+        uint32_t travel = (uint32_t)(diff < 0 ? -diff : diff);
+        uint32_t ms = (uint32_t)((uint64_t)travel * 1000u / eff_rate) + 3000u;
         if (ms > budget)
             budget = ms;
     }
@@ -436,8 +496,13 @@ arm_result_t arm_clear_fault(arm_driver_t *a) {
     refresh(a);
     if (health(a))
         return ARM_NOT_READY;
+    bool any_torque = false;
+    for (unsigned i = 0; i < 6; i++)
+        if (a->feedback[i].torque)
+            any_torque = true;
     a->fault = ARM_NO_FAULT;
-    a->mode = ARM_HOLD;
+    a->mode = any_torque ? ARM_HOLD : ARM_READY;
+    a->motion_budget_ms = 0;
     memset(a->tracking_since, 0, sizeof a->tracking_since);
     return ARM_OK;
 }
@@ -455,11 +520,18 @@ arm_result_t arm_apply_config(arm_driver_t *a, const arm_config_t *c) {
     if (!arm_can_configure(a))
         return ARM_BAD_STATE;
     a->config = *c;
+    memset(a->feedback, 0, sizeof a->feedback);
+    memset(a->stable, 0, sizeof a->stable);
+    memset(a->tracking_since, 0, sizeof a->tracking_since);
+    for (unsigned i = 0; i < 6; i++)
+        a->angle[i] = INT32_MIN;
     a->online_mask = 0;
     a->observed_mask = 0;
     a->mode = ARM_DISABLED;
     a->fault = ARM_NO_FAULT;
     a->reached_mask = 0;
+    a->hold_sent_mask = 0;
+    a->motion_budget_ms = 0;
     return ARM_OK;
 }
 void arm_encode_config(const arm_config_t *c, uint8_t out[ARM_CONFIG_WIRE_SIZE]) {

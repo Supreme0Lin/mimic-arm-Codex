@@ -3,7 +3,7 @@
 #include "host_protocol.h"
 typedef struct {
     uint32_t now, updated[6];
-    uint16_t goal[6];
+    uint16_t goal[6], profile_speed[6];
     arm_feedback_t servo[6];
     unsigned writes, torque_writes, reads;
     uint8_t missing_mask;

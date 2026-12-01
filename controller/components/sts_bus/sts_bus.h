@@ -12,7 +12,7 @@ typedef struct {
     sts_transport_t io;
     uint32_t timeout_ms;
     bool echo, initialized, needs_recovery;
-    uint8_t last_servo_error;
+    uint8_t last_servo_error, last_param_len;
     uint32_t transactions, failures, recovered;
 } sts_bus_t;
 typedef struct {

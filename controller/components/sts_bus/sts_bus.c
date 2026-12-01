@@ -74,6 +74,7 @@ static sts_status_t transact(sts_bus_t *b, const uint8_t *tx, size_t len, uint8_
     }
     b->transactions++;
     b->last_servo_error = 0;
+    b->last_param_len = 0;
     sts_status_t error = send(b, tx, len);
     if (error != STS_OK)
         goto fail;
@@ -128,8 +129,19 @@ static sts_status_t transact(sts_bus_t *b, const uint8_t *tx, size_t len, uint8_
             }
             if (reply.error) {
                 b->last_servo_error = reply.error;
-                error = STS_ERR_SERVO;
-                break;
+                if (reply.param_len == expected) {
+                    if (expected)
+                        memcpy(out, reply.params, expected);
+                    b->last_param_len = reply.param_len;
+                    b->failures++;
+                    return STS_ERR_SERVO;
+                }
+                if (reply.param_len == 0) {
+                    b->failures++;
+                    return STS_ERR_SERVO;
+                }
+                error = STS_ERR_LENGTH;
+                continue;
             }
             if (reply.param_len != expected) {
                 error = STS_ERR_LENGTH;
@@ -137,6 +149,7 @@ static sts_status_t transact(sts_bus_t *b, const uint8_t *tx, size_t len, uint8_
             }
             if (expected)
                 memcpy(out, reply.params, expected);
+            b->last_param_len = reply.param_len;
             return STS_OK;
         }
     }

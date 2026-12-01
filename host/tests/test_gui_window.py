@@ -109,5 +109,24 @@ class WindowTests(unittest.TestCase):
         self.assertIn('有效', self.window.notice.get_text())
 
 
+    def test_sliders_gripper_and_pose_sequence(self):
+        self.connect_arm()
+        # Hand-guided capture works even while torque is OFF (READY state)
+        self.window.capture_actual_button.clicked()
+        self.assertEqual(len(self.window.poses), 1)
+        self.enable_arm()
+        # Moving slider syncs target entry cleanly
+        self.window.rows[4]['slider'].set_value(0.6)
+        self.pump_for(0.05)
+        self.assertEqual(self.window.rows[4]['entry'].get_text(), '0.600')
+        self.window.capture_edited_button.clicked()
+        self.assertEqual(len(self.window.poses), 2)
+        # Execute recorded 2-pose sequence end-to-end
+        self.window.run_sequence_button.clicked()
+        self.wait_for(lambda: any('姿态序列执行完成' in line for line in self.window.log_lines), timeout=6)
+        self.wait_for(lambda: self.window.send_button.get_sensitive())
+        self.assertAlmostEqual(self.window.state['joints'][4]['angle_deg'], 0.6, delta=0.35)
+
+
 if __name__ == '__main__':
     unittest.main()
