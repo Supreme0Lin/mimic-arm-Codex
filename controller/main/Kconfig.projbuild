@@ -1,0 +1,35 @@
+menu "Mimic Arm Codex"
+config MIMIC_SERVO_TX_PIN
+ int "Servo UART TX GPIO"
+ default 17
+config MIMIC_SERVO_RX_PIN
+ int "Servo UART RX GPIO"
+ default 18
+config MIMIC_SERVO_ECHO
+ bool "Adapter echoes transmitted bytes"
+ default n
+choice MIMIC_HOST_TRANSPORT
+ prompt "Host binary protocol transport"
+ default MIMIC_HOST_USB
+config MIMIC_HOST_USB
+ bool "ESP32-S3 native USB Serial/JTAG"
+config MIMIC_HOST_UART
+ bool "UART2 (separate USB UART adapter)"
+config MIMIC_HOST_UART0
+ bool "UART0 (on-board USB UART bridge, no text console)"
+ help
+  Use the same UART0 as the on-board download adapter at 115200 baud.
+  ESP32-S3 standard pins are TX43/RX44; confirm your board wiring.
+  Select ESP_CONSOLE_NONE to keep console logs off the binary channel.
+endchoice
+config MIMIC_HOST_TX_PIN
+ int "Host UART TX GPIO"
+ default 43 if MIMIC_HOST_UART0
+ default 15
+ depends on MIMIC_HOST_UART || MIMIC_HOST_UART0
+config MIMIC_HOST_RX_PIN
+ int "Host UART RX GPIO"
+ default 44 if MIMIC_HOST_UART0
+ default 16
+ depends on MIMIC_HOST_UART || MIMIC_HOST_UART0
+endmenu

@@ -1,0 +1,10 @@
+build/
+controller/build/
+controller/build-uart0/
+controller/sdkconfig.uart0
+controller/sdkconfig.uart0.old
+*.o
+__pycache__/
+*.pyc
+controller/components/sts/test_sts
+mimic-arm-context*.md
